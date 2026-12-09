@@ -1,0 +1,9 @@
+.git
+.gitignore
+firmware/**/.pio
+**/__pycache__
+*.pyc
+app/recordings
+app/screenshots
+NRF24L01+PA.pdf
+RF_X-ray_v4.png

@@ -1,0 +1,22 @@
+# PlatformIO build outputs
+firmware/**/.pio/
+.pio/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# User recordings & screenshots (keep folders out of git)
+app/recordings/
+app/screenshots/
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

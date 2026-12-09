@@ -1,0 +1,24 @@
+services:
+  rf-xray:
+    build: .
+    image: rf-xray:latest
+    container_name: rf-xray
+    ports:
+      - "8988:8988"
+    environment:
+      - RFXRAY_WEB=1
+      - RFXRAY_WEB_PORT=8988
+      - RFXRAY_AUTO_SIM=1
+      # Set RFXRAY_SIM=1 to force simulation mode even when hardware is connected:
+      # - RFXRAY_SIM=1
+      # Optional explicit TCP bridge address (auto-detected on host.docker.internal:7777 by default):
+      # - RFXRAY_TCP=host.docker.internal:7777
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # On Linux, uncomment below to pass the ESP32 USB port directly into Docker (auto-detected!):
+    # devices:
+    #   - "/dev/ttyUSB0:/dev/ttyUSB0"
+    volumes:
+      - ./app/recordings:/rfxray/app/recordings
+      - ./app/screenshots:/rfxray/app/screenshots
+    restart: unless-stopped
