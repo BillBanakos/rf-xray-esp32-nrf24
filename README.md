@@ -2,7 +2,7 @@
 
 **What can you do with two €5 boards (an ESP32 DevKit + an nRF24L01+PA+LNA) that a €1,000 smartphone physically cannot?**
 
-**Strictly receive-only. Nothing transmits.**
+**Receive-only by default** (optional manual CW carrier TX in `[5] CW Lab` for PA+LNA link-budget demos).
 
 ![RF X-ray Live View](RF_X-ray_v4.png)
 
@@ -19,6 +19,7 @@ Smartphones lock their radios inside closed-source baseband firmware that only e
 8. **BLE `SCAN_REQ`, `CONNECT_IND`, IoT Sensors & Spam Detector:** The €2 nRF24 catches phones actively scanning Bluetooth (`SCAN_REQ`, CRC-24 verified) and live pairing channel maps (`CONNECT_IND`), while the ESP32 decodes AirPods batteries, AirTags, Google Fast Pair models, **live temperature/humidity sensors (RuuviTag, BTHome, Xiaomi, Govee)**, and **Flipper Zero / BLE spam floods**.
 9. **RF Foxhunt / Direction Finder (`[4]`):** Locks onto any AirTag, BLE device, or Wi-Fi AP with a full-screen live RSSI meter, peak hold, and 20 s sparkline—rotate the external SMA antenna (or shield it with your hand) to locate it in the room.
 10. **Hear 2.4 GHz (`s` key):** Plays the actual 25 kHz RF oscilloscope wave as audio (hear Wi-Fi beacons tick at 9.8 Hz and microwaves buzz at 50 Hz!) plus a live **Geiger-counter pitch** in Foxhunt mode.
+11. **CW / PA+LNA Link-Budget & Radiation Lab (`[5]`):** Dedicated lab view with 3 big readout cards, polar radiation pattern (**WITH vs WITHOUT PA+LNA**), zoomed narrowband CW spectrum (`fc ± 12 MHz`), walk-around power history (`±1σ`), live **Friis Link Budget** (margin & max range), **ESP32 live RSSI/SNR**, optional hardware CW carrier TX (`CONT_WAVE`, 4 PA steps up to `+20 dBm`), and PNG + CSV export.
 
 ---
 
@@ -131,6 +132,7 @@ Other handy flags:
 | `2` | **10-Minute Spectrum History** |
 | `3` / `m` | **Wi-Fi CSI Radar** (52 subcarriers, motion detector, breathing BPM, IFFT wall reflections) |
 | `4` | **RF Foxhunt / Direction Finder** (`↑`/`↓` or `[`/`]` to switch target) |
+| `5` | **CW / PA+LNA Link-Budget Lab** (`c` Calibrate · `w` Log WITH · `u` Log WITHOUT · `a` Angle +30° · `←`/`→` CW Freq · `t` Hardware CW TX · `↑`/`↓` Power/Distance · `e` Export PNG+CSV) |
 | `s` | Toggle **Hear 2.4 GHz** audio (25 kHz oscilloscope sound + Foxhunt Geiger pitch; native Windows) |
 | `b` | Cycle nRF24 RX bandwidth (`250K` max sensitivity · `1M` standard · `2M` wideband) |
 | `o` | Trigger 40 µs oscilloscope capture now |

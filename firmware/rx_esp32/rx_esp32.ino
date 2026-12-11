@@ -109,12 +109,16 @@ bool nrfPresent() {
 }
 
 // nRF24 shared control flags (written by Core 0 cmd handler, read by Core 1 nrfTask)
-constexpr uint8_t M_IDLE = 0, M_SCAN = 1;
+constexpr uint8_t M_IDLE = 0, M_SCAN = 1, M_CWRX = 2, M_CWTX = 3;
 volatile uint8_t  nrfMode = M_IDLE;
 volatile bool     nrfReconfig = false;
 volatile uint16_t sniffMs = 35;
 volatile bool     gfskEn = true;
 volatile uint8_t  nrfSweepRate = 1;       // 0 = 250 kbps, 1 = 1 Mbps, 2 = 2 Mbps
+volatile uint8_t  cwCh = 24;              // 2424 MHz default (matches beamsteer CW demo!)
+volatile uint8_t  cwPwr = 0;              // 0..3 = -18,-12,-6,0 dBm chip (+2,+8,+14,+20 dBm PA)
+volatile int8_t   cwEspRssi = -90;
+volatile int8_t   cwEspNf = -95;
 volatile bool     scopeReq = false;
 volatile uint8_t  scopeIdx = 37;
 volatile uint16_t scopeMs = 1000;
@@ -346,15 +350,64 @@ void runScope(uint8_t idx, uint32_t ms, uint16_t stepUs) {
   }
 }
 
+// Narrowband high-resolution CW receiver sweep: 25 MHz span centered on cwCh, 16x oversampling
+void cwRxSweep() {
+  uint8_t center = constrain((int)cwCh, 12, NCH - 13);
+  uint8_t bins[25] = {0};
+  nrfWrite(R_RF_SETUP, rfSetupForRate(nrfSweepRate));
+  for (uint8_t r = 0; r < 16; r++) {
+    for (uint8_t i = 0; i < 25; i++) {
+      ce(false);
+      nrfWrite(R_RF_CH, center - 12 + i);
+      ce(true);
+      delayMicroseconds(160);
+      if (nrfRead(R_RPD) & 0x01) bins[i]++;
+    }
+  }
+  ce(false);
+  nrfCmd(C_FLUSH_RX);
+
+  // Measure CW peak (center +-1 MHz), occupied width, and edge floor
+  uint8_t peak = bins[12];
+  if (bins[11] > peak) peak = bins[11];
+  if (bins[13] > peak) peak = bins[13];
+  uint8_t bwBins = 0;
+  for (uint8_t i = 0; i < 25; i++) if (bins[i] >= 4) bwBins++;
+  uint16_t edgeSum = bins[0] + bins[1] + bins[2] + bins[22] + bins[23] + bins[24];
+  uint8_t floorPct = (uint8_t)((edgeSum * 100) / (6 * 16));
+  uint8_t peakPct = (uint8_t)((peak * 100) / 16);
+
+  char line[128];
+  int n = sprintf(line, "k:%u,%u,%u,%u,%d,%d,", center, peakPct, floorPct, bwBins, (int)cwEspRssi, (int)cwEspNf);
+  for (uint8_t i = 0; i < 25; i++) n += sprintf(line + n, "%02x", bins[i]);
+  line[n++] = '\n';
+  sendRaw(line, n);
+}
+
+// nRF24L01+ hardware Continuous Wave (CW) carrier transmitter (datasheet 6.1.5)
+// RF_SETUP: bit7 CONT_WAVE | bit4 PLL_LOCK | bits2:1 RF_PWR (0=-18, 1=-12, 2=-6, 3=0 dBm chip)
+void nrfSetupCwTx(uint8_t ch, uint8_t pwr) {
+  ce(false);
+  nrfWrite(R_CONFIG, 0x00);
+  delay(2);
+  nrfWrite(R_CONFIG, 0x02);               // PWR_UP=1, PRIM_RX=0 (TX mode)
+  delay(3);
+  nrfWrite(R_RF_CH, constrain((int)ch, 0, NCH - 1));
+  nrfWrite(R_RF_SETUP, 0x90 | ((pwr & 0x03) << 1));
+  ce(true);                               // Hold CE HIGH -> pure unmodulated CW carrier!
+}
+
 void nrfTask(void *param) {
   uint8_t activeMode = M_IDLE;
   uint8_t sweepCnt = 0;
+  uint32_t lastTxBeat = 0;
   for (;;) {
     if (statusReq) {
       statusReq = false;
       bool ok = nrfPresent();
       sendLine(ok ? "INFO nrf24=ok" : "ERR nrf24 not responding - check wiring/power");
-      if (activeMode == M_SCAN) nrfSetupRx(nrfSweepRate);
+      if (activeMode == M_SCAN || activeMode == M_CWRX) nrfSetupRx(nrfSweepRate);
+      else if (activeMode == M_CWTX) nrfSetupCwTx(cwCh, cwPwr);
     }
     if (diagReq) {
       diagReq = false;
@@ -362,27 +415,50 @@ void nrfTask(void *param) {
       uint8_t st = nrfCmd(C_NOP);
       sendFmt("DIAG CONFIG=%02X STATUS=%02X SETUP_AW=%02X RF_CH=%02X RF_SETUP=%02X\n",
               nrfRead(R_CONFIG), st, nrfRead(R_SETUP_AW), nrfRead(R_RF_CH), nrfRead(R_RF_SETUP));
-      if (activeMode == M_SCAN) nrfSetupRx(nrfSweepRate);
+      if (activeMode == M_SCAN || activeMode == M_CWRX) nrfSetupRx(nrfSweepRate);
+      else if (activeMode == M_CWTX) nrfSetupCwTx(cwCh, cwPwr);
     }
     if (nrfReconfig || activeMode != nrfMode) {
       nrfReconfig = false;
       activeMode = nrfMode;
-      if (activeMode == M_SCAN) nrfSetupRx(nrfSweepRate);
-      else { ce(false); nrfWrite(R_CONFIG, 0x00); }
       static const char *rnames[3] = {"250K", "1M", "2M"};
-      sendFmt("INFO mode=%s reps=%u sniff=%u rate=%s\n",
-              activeMode == M_SCAN ? "SCAN" : "IDLE", REPS, sniffMs, rnames[nrfSweepRate % 3]);
+      if (activeMode == M_SCAN) {
+        nrfSetupRx(nrfSweepRate);
+        sendFmt("INFO mode=SCAN reps=%u sniff=%u rate=%s\n", REPS, sniffMs, rnames[nrfSweepRate % 3]);
+      } else if (activeMode == M_CWRX) {
+        nrfSetupRx(nrfSweepRate);
+        sendFmt("INFO mode=CWRX ch=%u rate=%s\n", cwCh, rnames[nrfSweepRate % 3]);
+      } else if (activeMode == M_CWTX) {
+        nrfSetupCwTx(cwCh, cwPwr);
+        sendFmt("INFO mode=CWTX ch=%u pwr=%u\n", cwCh, cwPwr);
+      } else {
+        ce(false);
+        nrfWrite(R_CONFIG, 0x00);
+        sendFmt("INFO mode=IDLE reps=%u sniff=%u rate=%s\n", REPS, sniffMs, rnames[nrfSweepRate % 3]);
+      }
     }
     if (scopeReq) {
       scopeReq = false;
       runScope(scopeIdx, scopeMs, scopeStepUs);
-      if (activeMode != M_SCAN) { ce(false); nrfWrite(R_CONFIG, 0x00); }
+      if (activeMode == M_CWTX) nrfSetupCwTx(cwCh, cwPwr);
+      else if (activeMode != M_SCAN && activeMode != M_CWRX) { ce(false); nrfWrite(R_CONFIG, 0x00); }
     }
     if (activeMode == M_SCAN) {
       scanLine();
       if (sniffMs) bleSniff();
       if (gfskEn && (++sweepCnt % 2 == 0)) gfskSniff();
-      vTaskDelay(1);                      // feed watchdog cleanly
+      vTaskDelay(1);
+    } else if (activeMode == M_CWRX) {
+      cwRxSweep();
+      vTaskDelay(1);
+    } else if (activeMode == M_CWTX) {
+      // Keep CE high emitting CW; send 10 Hz status heartbeat with live ESP32 near-field RSSI/NF
+      uint32_t now = millis();
+      if (now - lastTxBeat >= 100) {
+        lastTxBeat = now;
+        sendFmt("K:%u,%u,%d,%d\n", cwCh, cwPwr, (int)cwEspRssi, (int)cwEspNf);
+      }
+      vTaskDelay(pdMS_TO_TICKS(15));
     } else {
       vTaskDelay(pdMS_TO_TICKS(15));
     }
@@ -671,6 +747,8 @@ void promCb(void *buf, wifi_promiscuous_pkt_type_t type) {
   // Normal promiscuous Wi-Fi frame X-ray
   uint8_t ch = promCh;
   if (ch < 1 || ch > 13 || len < 10) return;
+  cwEspRssi = p->rx_ctrl.rssi;
+  cwEspNf = p->rx_ctrl.noise_floor;
   uint8_t ftype = (f[0] >> 2) & 3, sub = (f[0] >> 4) & 0x0F;
   uint32_t air = estAirUs(p->rx_ctrl);
   bool isLegacyB = (p->rx_ctrl.sig_mode == 0 && p->rx_ctrl.rate <= 3);
@@ -1086,6 +1164,21 @@ void handle(String c) {
   c.toUpperCase();
   if (c == "SCAN") { nrfMode = M_SCAN; nrfReconfig = true; }
   else if (c == "IDLE") { nrfMode = M_IDLE; nrfReconfig = true; }
+  else if (c.startsWith("CWRX ")) {
+    cwCh = constrain((int)c.substring(5).toInt(), 12, NCH - 13);
+    nrfMode = M_CWRX;
+    nrfReconfig = true;
+  } else if (c.startsWith("CWTX ")) {
+    int ch = 24, pwr = 0;
+    sscanf(c.substring(5).c_str(), "%d %d", &ch, &pwr);
+    cwCh = constrain(ch, 0, NCH - 1);
+    cwPwr = constrain(pwr, 0, 3);
+    nrfMode = M_CWTX;
+    nrfReconfig = true;
+  } else if (c == "CW OFF") {
+    nrfMode = M_SCAN;
+    nrfReconfig = true;
+  }
   else if (c == "STATUS") { statusReq = true; }
   else if (c == "DIAG") { diagReq = true; }
   else if (c.startsWith("SNIFF ")) {

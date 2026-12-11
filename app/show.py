@@ -344,6 +344,9 @@ class SimRadio:
         self.esp_mode = 'NORMAL'
         self.radar_ch = 6
         self.rate = 1
+        self.cw_ch = 24
+        self.cw_pwr = 3
+        self.sim_pa_on = True                  # toggle WITH vs WITHOUT PA+LNA in sim with 'v'
         self.q.put('INFO sim nrf24=ok ble=ok csi=ok')
         self.devs = {f'{random.getrandbits(48):012x}': self._payload(i) for i in range(38)}
         self.pending_scope = None
@@ -384,6 +387,19 @@ class SimRadio:
         c = cmd.strip().upper()
         if c in ('SCAN', 'IDLE'):
             self.mode = c
+        elif c.startswith('CWRX '):
+            self.cw_ch = int(c.split()[1])
+            self.mode = 'CWRX'
+            self.q.put(f'INFO mode=CWRX ch={self.cw_ch} rate=1M')
+        elif c.startswith('CWTX '):
+            p = c.split()
+            self.cw_ch = int(p[1])
+            self.cw_pwr = int(p[2]) if len(p) > 2 else 0
+            self.mode = 'CWTX'
+            self.q.put(f'INFO mode=CWTX ch={self.cw_ch} pwr={self.cw_pwr}')
+        elif c == 'CW OFF':
+            self.mode = 'SCAN'
+            self.q.put('INFO mode=SCAN reps=4 sniff=35 rate=1M')
         elif c.startswith('SCOPE'):
             self.pending_scope = int(c.split()[1])
         elif c.startswith('RATE '):
@@ -435,6 +451,28 @@ class SimRadio:
                 time.sleep(0.9)
                 self.q.put(self._scope(self.pending_scope))
                 self.pending_scope = None
+
+            if self.mode == 'CWRX':
+                # Simulate narrowband CW tone @ cw_ch with realistic PA+LNA gain & walking ripple
+                pa_boost = 1.0 if self.sim_pa_on else 0.36
+                walk = 0.85 + 0.14 * math.sin(t * 0.9)
+                bins = np.zeros(25, dtype=np.uint8)
+                for i in range(25):
+                    dist = abs(i - 12)
+                    p = (0.98 * pa_boost * walk) * math.exp(-(dist ** 2) / (3.2 if self.sim_pa_on else 1.4)) + 0.03
+                    bins[i] = int(np.random.binomial(16, min(1.0, max(0.0, p))))
+                pk = int(max(int(bins[11]), int(bins[12]), int(bins[13]))) * 100 // 16
+                fl = int((int(bins[:3].sum()) + int(bins[-3:].sum())) * 100 // (6 * 16))
+                bw = int((bins >= 4).sum())
+                esp_rssi = int((-44 if self.sim_pa_on else -63) + 3 * math.sin(t * 0.9) + random.randint(-1, 1))
+                self.q.put(f'k:{self.cw_ch},{pk},{fl},{bw},{esp_rssi},-95,{bins.tobytes().hex()}')
+                time.sleep(0.08)
+                continue
+            elif self.mode == 'CWTX':
+                tx_near = -26 - (3 - self.cw_pwr) * 6 + random.randint(-1, 1)
+                self.q.put(f'K:{self.cw_ch},{self.cw_pwr},{tx_near},-95')
+                time.sleep(0.10)
+                continue
 
             if self.mode == 'SCAN':
                 p = np.full(NCH, 0.01)
@@ -577,6 +615,26 @@ class State:
         self.hunt_hist = collections.deque(maxlen=180)
         self.hunt_rssi, self.hunt_peak, self.hunt_nf = -95, -95, -95
 
+        # CW / PA+LNA Link-Budget Lab state (View 5)
+        self.cw_ch = 24                        # 2424 MHz default
+        self.cw_tx = False
+        self.cw_tx_pwr = 3                     # 0..3 -> -18,-12,-6,0 dBm chip (+2,+8,+14,+20 dBm PA)
+        self.cw_bins = np.zeros(25)            # 0..100% RPD over [cw_ch-12 .. cw_ch+12]
+        self.cw_peak_bins = np.zeros(25)
+        self.cw_ref_bins = None                # saved WITHOUT PA+LNA narrowband spectrum
+        self.cw_pk_pct, self.cw_fl_pct, self.cw_bw = 0, 0, 0
+        self.cw_esp_rssi, self.cw_esp_nf = -90, -95
+        self.cw_dbm = -88.0                    # EWMA estimated received power (dBm)
+        self.cw_cal_dbm = -68.0                # calibrated 0.0 dB reference
+        self.cw_calibrated = False
+        self.cw_hist = np.full(160, np.nan)    # calibrated dB history
+        self.cw_logged_with = None             # logged WITH PA+LNA (dB rel cal)
+        self.cw_logged_without = None          # logged WITHOUT PA+LNA (dB rel cal)
+        self.cw_angle_deg = 0                  # current polar step (0..330 deg, step 30)
+        self.cw_polar_with = {}                # deg -> dB rel cal
+        self.cw_polar_without = {}             # deg -> dB rel cal
+        self.cw_dist_m = 10.0                  # user-adjustable link-budget demo distance (m)
+
         self.events = collections.deque(maxlen=8)     # (ts, text, is_alert)
         self.cool = {}
 
@@ -653,6 +711,12 @@ class State:
             elif tag == 'f:':
                 rssi, nf = map(int, line[2:].split(','))
                 self.on_hunt(rssi, nf)
+            elif tag == 'k:':
+                ch, pk, fl, bw, er, enf, hx = line[2:].split(',')
+                self.on_cw_rx(int(ch), int(pk), int(fl), int(bw), int(er), int(enf), bytes.fromhex(hx))
+            elif tag == 'K:':
+                ch, pwr, er, enf = map(int, line[2:].split(','))
+                self.on_cw_tx(ch, pwr, er, enf)
             elif tag == 't:':
                 t10, heap, rng, csi, rt = line[2:].split(',')
                 self.temp_c = int(t10) / 10.0
@@ -917,6 +981,31 @@ class State:
         self.hunt_peak = max(self.hunt_peak, rssi)
         self.hunt_hist.append((time.time(), rssi))
 
+    def on_cw_rx(self, ch, pk, fl, bw, esp_rssi, esp_nf, raw_bins):
+        if len(raw_bins) != 25:
+            return
+        self.cw_ch = ch
+        self.cw_pk_pct, self.cw_fl_pct, self.cw_bw = pk, fl, bw
+        self.cw_esp_rssi, self.cw_esp_nf = esp_rssi, esp_nf
+        arr = np.frombuffer(raw_bins, dtype=np.uint8).astype(float) * (100.0 / 16.0)
+        self.cw_bins = arr
+        self.cw_peak_bins = np.maximum(self.cw_peak_bins * 0.992, arr)
+        # Estimate continuous dBm metric: blend nRF24 RPD occupancy + occupied BW + ESP32 RSSI
+        nrf_est = -88.0 + 0.34 * pk + min(14.0, bw * 1.4)
+        est = 0.65 * nrf_est + 0.35 * float(esp_rssi) if esp_rssi > -92 else nrf_est
+        self.cw_dbm = 0.30 * est + 0.70 * self.cw_dbm
+        rel = self.cw_dbm - self.cw_cal_dbm
+        self.cw_hist[:-1] = self.cw_hist[1:]
+        self.cw_hist[-1] = rel
+
+    def on_cw_tx(self, ch, pwr, esp_rssi, esp_nf):
+        self.cw_ch, self.cw_tx_pwr = ch, pwr
+        self.cw_esp_rssi, self.cw_esp_nf = esp_rssi, esp_nf
+        pa_dbm = (-18, -12, -6, 0)[pwr & 3] + 20.0
+        self.cw_dbm = pa_dbm
+        self.cw_hist[:-1] = self.cw_hist[1:]
+        self.cw_hist[-1] = pa_dbm - 0.0        # show PA gain directly above 0 dBm bare chip!
+
 
 # ====================================================================== Focused Projector GUI
 class Show:
@@ -954,18 +1043,21 @@ class Show:
             return
         fx, fy = self.fig.transFigure.inverted().transform((e.x, e.y))
         if fy > 0.94:
-            if 0.11 <= fx < 0.20:
+            if 0.11 <= fx < 0.19:
                 self.set_view('live')
-            elif 0.20 <= fx < 0.30:
+            elif 0.19 <= fx < 0.28:
                 self.set_view('long')
-            elif 0.30 <= fx < 0.43:
+            elif 0.28 <= fx < 0.40:
                 self.set_view('radar')
-            elif 0.43 <= fx < 0.56:
+            elif 0.40 <= fx < 0.50:
                 self.set_view('hunt')
+            elif 0.50 <= fx < 0.61:
+                self.set_view('cw')
 
     def on_close(self, _):
         self.audio.stop()
         try:
+            self.radio.send('CW OFF')
             self.radio.send('RADAR OFF')
             self.radio.send('IDLE')
         except Exception:
@@ -982,6 +1074,8 @@ class Show:
             self.set_view('radar')
         elif k == '4':
             self.set_view('hunt')
+        elif k == '5':
+            self.set_view('cw')
         elif k == 's':
             if not self.audio.supported:
                 self.flash = 'audio only on native Windows host'
@@ -992,6 +1086,8 @@ class Show:
                 self.flash = 'Hear 2.4 GHz audio: ON' if self.audio.enabled else 'Hear 2.4 GHz audio: OFF'
                 if self.audio.enabled and self.st.scope and self.view in ('live', 'long'):
                     self.audio.play_scope(self.st.scope['bits'], self.st.scope['dt'])
+        elif self.view == 'cw' and k in ('c', 'w', 'u', 'a', 't', 'e', 'v', 'left', 'right', 'up', 'down'):
+            self.on_cw_key(k)
         elif k in ('up', '['):
             if self.view == 'hunt':
                 self.shift_hunt(-1)
@@ -1006,6 +1102,7 @@ class Show:
         elif k == 'h':
             self.st.peak[:] = 0
             self.st.hunt_peak = -95
+            self.st.cw_peak_bins[:] = 0
             self.flash = 'peaks cleared'
         elif k == 'o':
             self.request_scope(force=True)
@@ -1054,15 +1151,91 @@ class Show:
         self.scope_flip = not self.scope_flip
         self.radio.send(f'SCOPE {idx} 1000 40')
 
+    def on_cw_key(self, k):
+        st = self.st
+        if k == 'c':
+            st.cw_cal_dbm = st.cw_dbm
+            st.cw_calibrated = True
+            st.cw_hist[:] = np.nan
+            self.flash = f'CW Calibrated: 0.0 dB = {st.cw_cal_dbm:.1f} dBm'
+        elif k == 'w':
+            rel = st.cw_dbm - st.cw_cal_dbm
+            st.cw_logged_with = rel
+            st.cw_polar_with[st.cw_angle_deg] = rel
+            self.flash = f'Logged WITH PA+LNA @ {st.cw_angle_deg}°: {rel:+.1f} dB'
+        elif k == 'u':
+            rel = st.cw_dbm - st.cw_cal_dbm
+            st.cw_logged_without = rel
+            st.cw_ref_bins = st.cw_bins.copy()
+            st.cw_polar_without[st.cw_angle_deg] = rel
+            self.flash = f'Logged WITHOUT PA+LNA @ {st.cw_angle_deg}°: {rel:+.1f} dB'
+        elif k == 'a':
+            st.cw_angle_deg = (st.cw_angle_deg + 30) % 360
+            self.flash = f'Polar angle -> {st.cw_angle_deg}° (press w=WITH or u=WITHOUT)'
+        elif k == 'left':
+            st.cw_ch = max(12, st.cw_ch - 1)
+            st.cw_peak_bins[:] = 0
+            self.radio.send(f'CWTX {st.cw_ch} {st.cw_tx_pwr}' if st.cw_tx else f'CWRX {st.cw_ch}')
+            self.flash = f'CW freq -> {F0 + st.cw_ch} MHz'
+        elif k == 'right':
+            st.cw_ch = min(NCH - 13, st.cw_ch + 1)
+            st.cw_peak_bins[:] = 0
+            self.radio.send(f'CWTX {st.cw_ch} {st.cw_tx_pwr}' if st.cw_tx else f'CWRX {st.cw_ch}')
+            self.flash = f'CW freq -> {F0 + st.cw_ch} MHz'
+        elif k == 't':
+            st.cw_tx = not st.cw_tx
+            st.cw_hist[:] = np.nan
+            if st.cw_tx:
+                self.radio.send(f'CWTX {st.cw_ch} {st.cw_tx_pwr}')
+                pa_dbm = (-18, -12, -6, 0)[st.cw_tx_pwr] + 20
+                self.flash = f'CW TX ON @ {F0 + st.cw_ch} MHz ({pa_dbm:+d} dBm PA!)'
+            else:
+                self.radio.send(f'CWRX {st.cw_ch}')
+                self.flash = f'CW TX OFF -> RX mode @ {F0 + st.cw_ch} MHz'
+        elif k in ('up', 'down'):
+            if st.cw_tx:
+                st.cw_tx_pwr = max(0, min(3, st.cw_tx_pwr + (1 if k == 'up' else -1)))
+                self.radio.send(f'CWTX {st.cw_ch} {st.cw_tx_pwr}')
+                chip = (-18, -12, -6, 0)[st.cw_tx_pwr]
+                self.flash = f'CW TX power -> {chip} dBm chip ({chip + 20:+d} dBm with PA)'
+            else:
+                dists = (1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0)
+                idx = min(range(len(dists)), key=lambda i: abs(dists[i] - st.cw_dist_m))
+                idx = max(0, min(len(dists) - 1, idx + (1 if k == 'up' else -1)))
+                st.cw_dist_m = dists[idx]
+                self.flash = f'Link budget distance -> {st.cw_dist_m:.0f} m'
+        elif k == 'v' and isinstance(self.radio, SimRadio):
+            self.radio.sim_pa_on = not self.radio.sim_pa_on
+            self.flash = 'Sim: WITH PA+LNA (+20 dB)' if self.radio.sim_pa_on else 'Sim: WITHOUT PA+LNA (bare)'
+        elif k == 'e':
+            os.makedirs(os.path.join(HERE, 'recordings'), exist_ok=True)
+            ts = time.strftime('%Y%m%d_%H%M%S')
+            png = os.path.join(HERE, 'recordings', f'cw_lab_{ts}.png')
+            csvp = os.path.join(HERE, 'recordings', f'cw_lab_{ts}.csv')
+            self.fig.savefig(png, dpi=120, facecolor='#05050a')
+            with open(csvp, 'w', newline='', encoding='utf-8') as fh:
+                w = csv.writer(fh)
+                w.writerow(['cw_freq_MHz', F0 + st.cw_ch, 'cal_ref_dBm', f'{st.cw_cal_dbm:.2f}'])
+                w.writerow(['angle_deg', 'with_PA_LNA_dB', 'without_PA_LNA_dB'])
+                for deg in range(0, 360, 30):
+                    wv = st.cw_polar_with.get(deg, '')
+                    uv = st.cw_polar_without.get(deg, '')
+                    if wv != '' or uv != '':
+                        w.writerow([deg, f'{wv:.2f}' if wv != '' else '', f'{uv:.2f}' if uv != '' else ''])
+            self.flash = f'Exported cw_lab_{ts}.png + .csv'
+
     # ---------------- View switching (keeps GUI razor-sharp!)
     def set_view(self, v):
         prev = self.view
         self.view = v
-        # Toggle ESP32 special radio modes cleanly
+        # Toggle ESP32/nRF24 special radio modes cleanly
         if prev == 'radar' and v != 'radar':
             self.radio.send('RADAR OFF')
         elif prev == 'hunt' and v != 'hunt':
             self.radio.send('HUNT OFF')
+        elif prev == 'cw' and v != 'cw':
+            self.st.cw_tx = False
+            self.radio.send('CW OFF')
 
         is_main = v in ('live', 'long')
         for ax in self.main_axes:
@@ -1071,6 +1244,8 @@ class Show:
             ax.set_visible(v == 'radar')
         for ax in self.hunt_axes:
             ax.set_visible(v == 'hunt')
+        for ax in self.cw_axes:
+            ax.set_visible(v == 'cw')
 
         if is_main:
             if v == 'live':
@@ -1094,12 +1269,19 @@ class Show:
         elif v == 'hunt':
             self.refresh_hunt_targets()
             self.lock_hunt_target()
+        elif v == 'cw':
+            self.st.cw_tx = False
+            self.st.cw_peak_bins[:] = 0
+            self.radio.send(f'CWRX {self.st.cw_ch}')
+            self.flash = f'CW Lab @ {F0 + self.st.cw_ch} MHz · c=Cal w=WITH u=WITHOUT a=Angle t=TX'
 
         # Highlight active tab
-        tabs = [('live', '[1] LIVE'), ('long', '[2] 10-MIN'), ('radar', '[3] Wi-Fi RADAR'), ('hunt', '[4] FOXHUNT')]
+        tabs = [('live', '[1] LIVE'), ('long', '[2] 10-MIN'), ('radar', '[3] Wi-Fi RADAR'),
+                ('hunt', '[4] FOXHUNT'), ('cw', '[5] CW LAB')]
         for (tv, _), txt in zip(tabs, self.tab_texts):
             active = (tv == v)
-            col_active = C_RAD if tv == 'radar' else (C_NRF if tv in ('live', 'long') else C_MIX)
+            col_active = ('#46c26a' if tv == 'cw' else C_RAD if tv == 'radar'
+                          else C_NRF if tv in ('live', 'long') else C_MIX)
             txt.set_color('#05050a' if active else '#9aa0b4')
             txt.set_bbox(dict(boxstyle='round,pad=0.28',
                               fc=col_active if active else '#151524',
@@ -1159,11 +1341,11 @@ class Show:
         # Persistent Header + Tabs + Telemetry + Ticker
         f.text(0.015, 0.968, 'RF X-RAY', fontsize=19, weight='bold', color='white', va='center')
         self.tab_texts = []
-        tab_x = 0.125
-        for label in ('[1] LIVE', '[2] 10-MIN', '[3] Wi-Fi RADAR', '[4] FOXHUNT'):
-            t = f.text(tab_x, 0.968, label, fontsize=10, weight='bold', va='center')
+        tab_specs = [(0.118, '[1] LIVE'), (0.195, '[2] 10-MIN'), (0.285, '[3] Wi-Fi RADAR'),
+                     (0.405, '[4] FOXHUNT'), (0.508, '[5] CW LAB')]
+        for tx, label in tab_specs:
+            t = f.text(tx, 0.968, label, fontsize=9.8, weight='bold', va='center')
             self.tab_texts.append(t)
-            tab_x += 0.085 if 'LIVE' in label else (0.095 if '10' in label else 0.125)
 
         self.t_telem = f.text(0.985, 0.968, '', ha='right', va='center', fontsize=9.5, family=MONO, color='#8ecae6')
         self.t_ticker = f.text(0.50, 0.922, '', ha='center', va='center', fontsize=11.5, weight='bold', color='gold')
@@ -1322,10 +1504,91 @@ class Show:
         self.ax_hhist.set_ylabel('dBm', fontsize=9); self.ax_hhist.set_xlabel('seconds ago', fontsize=8.5)
         self.hunt_axes = [ph1, ph2, self.ax_hbar, self.ax_hhist]
 
+        # ======================== VIEW 5: CW / PA+LNA LINK-BUDGET LAB ========================
+        C_OK = '#46c26a'
+        self.cw_axes = []
+        # Top strip: 3 big readout cards (inspired by beamsteer_cw_simple.py)
+        pc1 = self.panel(f, [0.038, 0.720, 0.305, 0.170], 'CW POWER  ·  nRF24 + PA/LNA', C_NRF)
+        self.t_cw_pwr = pc1.text(0.5, 0.50, '-- dBm', transform=pc1.transAxes, ha='center', va='center',
+                                 fontsize=32, weight='bold', color='white')
+        self.t_cw_pwr_sub = pc1.text(0.5, 0.16, '2424 MHz · CW RX mode', transform=pc1.transAxes,
+                                     ha='center', va='center', fontsize=9.2, family=MONO, color='#cbd5e1')
+
+        pc2 = self.panel(f, [0.354, 0.720, 0.305, 0.170], 'PA+LNA GAIN  ·  WITH − WITHOUT', C_OK)
+        self.t_cw_diff = pc2.text(0.5, 0.50, '+0.0 dB', transform=pc2.transAxes, ha='center', va='center',
+                                  fontsize=32, weight='bold', color=C_OK)
+        self.t_cw_diff_sub = pc2.text(0.5, 0.16, 'Press c=Cal · w=WITH · u=WITHOUT', transform=pc2.transAxes,
+                                      ha='center', va='center', fontsize=9.2, family=MONO, color=C_OK)
+
+        pc3 = self.panel(f, [0.670, 0.720, 0.315, 0.170], 'FRIIS LINK BUDGET & ESP32 RADIO', C_ESP)
+        self.t_cw_rng = pc3.text(0.5, 0.52, '~-- m', transform=pc3.transAxes, ha='center', va='center',
+                                 fontsize=30, weight='bold', color=C_RAD)
+        self.t_cw_rng_sub = pc3.text(0.5, 0.16, 'Margin: -- dB · ESP32: -- dBm', transform=pc3.transAxes,
+                                     ha='center', va='center', fontsize=8.8, family=MONO, color='#cbd5e1')
+
+        # Top-Left: Polar Radiation / Walk-Around Pattern Diagram
+        p_pol_box = self.panel(f, [0.038, 0.388, 0.460, 0.318], 'Radiation Diagram (Polar · WITH vs WITHOUT PA+LNA)', C_NRF)
+        self.ax_pol = f.add_axes([0.105, 0.408, 0.275, 0.235], projection='polar')
+        self.ax_pol.set_facecolor('#07070c')
+        self.ax_pol.set_theta_zero_location('N')
+        self.ax_pol.set_theta_direction(-1)
+        self.ax_pol.set_ylim(-20, 28)
+        self.ax_pol.set_yticks([-10, 0, 10, 20])
+        self.ax_pol.tick_params(labelsize=7, colors='#9aa0b4')
+        self.ax_pol.grid(color='#2a2a40', alpha=0.6)
+        self.l_pol_with, = self.ax_pol.plot([], [], color=C_NRF, lw=2.4, marker='o', ms=4, label='WITH PA+LNA')
+        self.l_pol_wo, = self.ax_pol.plot([], [], color=C_ESP, lw=2.0, ls='--', marker='s', ms=3.5, label='WITHOUT')
+        self.l_pol_needle, = self.ax_pol.plot([0, 0], [-20, 24], color=C_WARN, lw=3.0)
+        self.ax_pol.legend(loc='upper left', bbox_to_anchor=(1.08, 0.98), fontsize=7.8, framealpha=0.35)
+
+        # Top-Right: Zoomed Narrowband CW Spectrum (fc +- 12 MHz)
+        p_cws = self.panel(f, [0.515, 0.388, 0.470, 0.318], 'Narrowband CW Spectrum (fc ± 12 MHz · 16x Oversampled)', C_NRF)
+        self.ax_cws = p_cws.inset_axes([0.10, 0.17, 0.86, 0.68])
+        self.ax_cws.set_facecolor('#07070c')
+        offs = np.arange(-12, 13)
+        self.ax_cws.axvline(0, color='white', ls=':', lw=1.2, alpha=0.8)
+        self.l_cws_wo, = self.ax_cws.plot(offs, np.zeros(25), color=C_ESP, lw=1.6, ls='--', label='WITHOUT ref')
+        self.l_cws_pk, = self.ax_cws.plot(offs, np.zeros(25), color=C_NRF, lw=1.3, alpha=0.7, drawstyle='steps-mid', label='peak')
+        self.l_cws_now, = self.ax_cws.plot(offs, np.zeros(25), color='white', lw=2.2, drawstyle='steps-mid', label='live')
+        self.ax_cws.set_ylim(-2, 108); self.ax_cws.set_xlim(-12.5, 12.5)
+        self.ax_cws.set_xlabel('Offset from CW frequency (MHz)  ·  ←/→ tune', fontsize=8)
+        self.ax_cws.set_ylabel('RPD hit %', fontsize=8)
+        self.ax_cws.tick_params(labelsize=7.5)
+        self.ax_cws.legend(loc='upper right', fontsize=7, framealpha=0.3, ncol=3)
+
+        # Bottom-Left: Walk-Around / Power History (with +-1 sigma band)
+        p_cwh = self.panel(f, [0.038, 0.055, 0.460, 0.318], 'Walk-Around Power History (Calibrated dB · ±1σ band)', C_WARN)
+        self.ax_cwh = p_cwh.inset_axes([0.11, 0.16, 0.85, 0.69])
+        self.ax_cwh.set_facecolor('#07070c')
+        self.ax_cwh.axhline(0, color='#3a4f66', lw=1.0)
+        self.l_cwh_mean = self.ax_cwh.axhline(0, color='white', ls='--', lw=1.0, alpha=0.7)
+        self.l_cwh_hi = self.ax_cwh.axhline(0, color=C_WARN, ls=':', lw=0.8, alpha=0.5)
+        self.l_cwh_lo = self.ax_cwh.axhline(0, color=C_WARN, ls=':', lw=0.8, alpha=0.5)
+        self.l_cwh, = self.ax_cwh.plot(np.arange(160), np.full(160, np.nan), color=C_WARN, lw=2.0)
+        self.ax_cwh.set_ylim(-25, 30); self.ax_cwh.set_xlim(0, 159)
+        self.ax_cwh.set_ylabel('Rel. Power (dB)', fontsize=8); self.ax_cwh.set_xlabel('samples (move around room!)', fontsize=8)
+        self.ax_cwh.tick_params(labelsize=7.5)
+
+        # Bottom-Right: WITH vs WITHOUT Bars + Friis Link Budget Breakdown
+        p_cwb = self.panel(f, [0.515, 0.055, 0.470, 0.318], 'WITH vs WITHOUT PA+LNA & Friis Link Budget', C_MIX)
+        self.ax_cwb = p_cwb.inset_axes([0.09, 0.16, 0.41, 0.68])
+        self.ax_cwb.set_facecolor('#07070c')
+        self.b_cw = self.ax_cwb.bar([0, 1, 2], [0.0, 0.0, 0.0], width=0.55, color=[C_ESP, '#64748b', C_NRF])
+        self.ax_cwb.axhline(0, color='#3a4f66', lw=1.0)
+        self.l_cwb_live = self.ax_cwb.axhline(0, color=C_WARN, ls='--', lw=1.8)
+        self.ax_cwb.set_xticks([0, 1, 2]); self.ax_cwb.set_xticklabels(['WITHOUT', 'CAL 0', 'WITH'], fontsize=7.5)
+        self.ax_cwb.set_ylim(-20, 28); self.ax_cwb.set_ylabel('dB (rel cal)', fontsize=7.5)
+        self.ax_cwb.tick_params(labelsize=7.5)
+        self.t_cw_budget = p_cwb.text(0.53, 0.84, '', transform=p_cwb.transAxes, va='top',
+                                      fontsize=8.2, family=MONO, color='#e2e8f0', linespacing=1.42)
+
+        self.cw_axes = [pc1, pc2, pc3, p_pol_box, self.ax_pol, p_cws, self.ax_cws, p_cwh, self.ax_cwh, p_cwb, self.ax_cwb]
+
         # Bottom persistent status + hotkeys bar
         self.t_status = f.text(0.015, 0.014, '', fontsize=8.5, color='#9aa0b4')
-        f.text(0.985, 0.014, '1 Live  2 10m  3 CSI Radar  4 Foxhunt  s Audio  ↑/↓ Target  b nRF Rate  o Scope  h Clear  r Rec  p Shot  f Full',
-               fontsize=8.2, color='#7c859e', ha='right')
+        self.t_keys = f.text(0.985, 0.014,
+                             '1 Live  2 10m  3 CSI Radar  4 Foxhunt  5 CW Lab  s Audio  b Rate  o Scope  h Clear  r Rec  p Shot  f Full',
+                             fontsize=8.1, color='#7c859e', ha='right')
 
     # ---------------- Update loop
     def update(self, _):
@@ -1364,6 +1627,13 @@ class Show:
             self.draw_radar()
         elif self.view == 'hunt':
             self.draw_hunt()
+        elif self.view == 'cw':
+            self.draw_cw()
+
+        if self.view == 'cw':
+            self.t_keys.set_text('CW LAB: c Cal  w Log WITH  u Log WITHOUT  a Angle+30°  ←/→ Freq  t CW TX  ↑/↓ Pwr/Dist  e Export  1-5 Views')
+        else:
+            self.t_keys.set_text('1 Live  2 10m  3 CSI Radar  4 Foxhunt  5 CW Lab  s Audio  b Rate  o Scope  h Clear  r Rec  p Shot  f Full')
 
         rec = ' | ● REC' if self.rec else ''
         snd = ' | 🔊 AUDIO' if self.audio.enabled else ''
@@ -1563,6 +1833,117 @@ class Show:
             xs = [ts - t0 for ts, _ in st.hunt_hist if t0 - ts < 20.0]
             ys = [r for ts, r in st.hunt_hist if t0 - ts < 20.0]
             self.l_hhist.set_data(xs, ys)
+
+    def draw_cw(self):
+        st = self.st
+        freq_mhz = F0 + st.cw_ch
+        # Friis Free-Space Path Loss at 2.4 GHz: FSPL(dB) = 20*log10(d_m) + 20*log10(f_MHz) - 27.55
+        d_m = st.cw_dist_m
+        fspl = 20.0 * math.log10(max(0.5, d_m)) + 20.0 * math.log10(freq_mhz) - 27.55
+        chip_tx = (-18.0, -12.0, -6.0, 0.0)[st.cw_tx_pwr]
+        rx_sens = {'250K': -94.0, '1M': -85.0, '2M': -82.0}.get(st.nrf_rate, -85.0)
+        pa_gain, lna_gain, ant_gain = 20.0, 20.0, 3.0
+        prx_with = chip_tx + pa_gain + ant_gain - fspl + ant_gain + lna_gain
+        prx_wo = chip_tx + 0.0 - fspl + 0.0
+        margin_with = prx_with - rx_sens
+        margin_wo = prx_wo - rx_sens
+        # Max free-space line-of-sight range (Friis) with 10 dB fade margin
+        max_fspl_w = (chip_tx + pa_gain + 2 * ant_gain + lna_gain) - (rx_sens + 10.0)
+        max_fspl_wo = chip_tx - (rx_sens + 10.0)
+        rng_with = 10.0 ** ((max_fspl_w + 27.55 - 20.0 * math.log10(freq_mhz)) / 20.0)
+        rng_wo = 10.0 ** ((max_fspl_wo + 27.55 - 20.0 * math.log10(freq_mhz)) / 20.0)
+
+        # Card 1: Live CW Power (TX or RX)
+        if st.cw_tx:
+            pa_out = chip_tx + pa_gain
+            self.t_cw_pwr.set_text(f'{pa_out:+.0f} dBm')
+            self.t_cw_pwr.set_color(C_WARN)
+            self.t_cw_pwr_sub.set_text(f'TX CW ON @ {freq_mhz} MHz (chip {chip_tx:.0f} + 20dB PA)')
+        else:
+            self.t_cw_pwr.set_text(f'{st.cw_dbm:.1f} dBm')
+            self.t_cw_pwr.set_color('white')
+            self.t_cw_pwr_sub.set_text(f'{freq_mhz} MHz · RPD {st.cw_pk_pct}% · BW ~{st.cw_bw} MHz')
+
+        # Card 2: PA+LNA Delta (WITH - WITHOUT or rel calibrated)
+        if st.cw_tx:
+            delta = pa_gain
+            sub = f'PA STEP {st.cw_tx_pwr + 1}/4 · ↑/↓ power · t=RX'
+            col = C_WARN
+        elif st.cw_logged_with is not None and st.cw_logged_without is not None:
+            delta = st.cw_logged_with - st.cw_logged_without
+            sub = f'Measured WITH − WITHOUT @ {freq_mhz} MHz'
+            col = '#46c26a' if delta > 3 else C_NRF
+        else:
+            delta = st.cw_dbm - st.cw_cal_dbm
+            sub = 'CALIBRATED REF (w=WITH · u=WITHOUT)' if st.cw_calibrated else 'Press c=Calibrate · w=WITH · u=WITHOUT'
+            col = '#46c26a' if abs(delta) < 1.5 else (C_NRF if delta > 0 else C_ESP)
+        self.t_cw_diff.set_text(f'{delta:+.1f} dB')
+        self.t_cw_diff.set_color(col)
+        self.t_cw_diff_sub.set_text(sub)
+        self.t_cw_diff_sub.set_color(col)
+
+        # Card 3: Link Budget & ESP32 live RF
+        rng_txt = f'~{rng_with / 1000:.1f} km' if rng_with >= 1000 else f'~{rng_with:.0f} m'
+        esp_snr = max(0, st.cw_esp_rssi - st.cw_esp_nf)
+        self.t_cw_rng.set_text(rng_txt)
+        self.t_cw_rng_sub.set_text(f'Bare: ~{rng_wo:.0f}m · ESP32: {st.cw_esp_rssi}dBm (SNR {esp_snr}dB)')
+
+        # Polar Diagram: WITH vs WITHOUT PA+LNA + rotating needle
+        if st.cw_polar_with:
+            angs = sorted(st.cw_polar_with)
+            th = np.deg2rad(angs + [angs[0]])
+            rv = [st.cw_polar_with[a] for a in angs] + [st.cw_polar_with[angs[0]]]
+            self.l_pol_with.set_data(th, rv)
+        if st.cw_polar_without:
+            angs = sorted(st.cw_polar_without)
+            th = np.deg2rad(angs + [angs[0]])
+            rv = [st.cw_polar_without[a] for a in angs] + [st.cw_polar_without[angs[0]]]
+            self.l_pol_wo.set_data(th, rv)
+        rad = math.radians(st.cw_angle_deg)
+        cur_rel = max(-18.0, min(26.0, st.cw_dbm - st.cw_cal_dbm))
+        self.l_pol_needle.set_data([rad, rad], [-20, cur_rel])
+
+        # Zoomed CW Spectrum
+        if st.cw_tx:
+            # Show sharp synthetic TX carrier marker at 0 MHz offset while transmitting
+            tx_curve = np.zeros(25)
+            tx_curve[12] = 25.0 + 25.0 * st.cw_tx_pwr
+            tx_curve[11] = tx_curve[13] = tx_curve[12] * 0.35
+            self.l_cws_now.set_ydata(tx_curve)
+            self.l_cws_pk.set_ydata(tx_curve)
+        else:
+            self.l_cws_now.set_ydata(st.cw_bins)
+            self.l_cws_pk.set_ydata(st.cw_peak_bins)
+        if st.cw_ref_bins is not None:
+            self.l_cws_wo.set_ydata(st.cw_ref_bins)
+
+        # Walk-around power history + +-1 sigma band
+        self.l_cwh.set_ydata(st.cw_hist)
+        valid = st.cw_hist[~np.isnan(st.cw_hist)]
+        if valid.size > 3:
+            recent = valid[-40:]
+            mu, sd = float(np.mean(recent)), float(np.std(recent))
+            self.l_cwh_mean.set_ydata([mu, mu])
+            self.l_cwh_hi.set_ydata([mu + sd, mu + sd])
+            self.l_cwh_lo.set_ydata([mu - sd, mu - sd])
+
+        # Comparison bars + Friis Link Budget breakdown
+        wo_v = st.cw_logged_without if st.cw_logged_without is not None else 0.0
+        w_v = st.cw_logged_with if st.cw_logged_with is not None else 0.0
+        for bar, val in zip(self.b_cw, (wo_v, 0.0, w_v)):
+            bar.set_height(val)
+        self.l_cwb_live.set_ydata([cur_rel, cur_rel])
+
+        self.t_cw_budget.set_text(
+            f"FRIIS LINK BUDGET @ {d_m:.0f} m\n"
+            f"Freq:   {freq_mhz} MHz ({st.nrf_rate})\n"
+            f"FSPL:  -{fspl:5.1f} dB\n"
+            f"TX+PA:  {chip_tx:+.0f} + {pa_gain:.0f} dB\n"
+            f"RX+LNA: {rx_sens:.0f} sens +{lna_gain:.0f} LNA\n"
+            f"WITH:   {prx_with:+.1f} dBm ({margin_with:+.0f}dB)\n"
+            f"BARE:   {prx_wo:+.1f} dBm ({margin_wo:+.0f}dB)\n"
+            f"Angle:  {st.cw_angle_deg:3d}° · ESP {st.temp_c:.1f}°C"
+        )
 
 
 def main():
